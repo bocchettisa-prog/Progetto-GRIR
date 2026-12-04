@@ -118,11 +118,16 @@ def import_rec(path, historical_records=None, import_warnings=None):
     if missing_item_line and historical_records is None:
         raise ValueError('Previous REC has no Items line column; historical SAP records are required for safe matching.')
     candidates={}
+    ordered_sap={}
     if missing_item_line:
         from collections import defaultdict
         candidates=defaultdict(list)
+        ordered_sap=defaultdict(list)
         for item in historical_records:
             candidates[(item['po'],item['current_minor'])].append(item['item_line'])
+            ordered_sap[item['po']].append((int(item['item_line']), item['current_minor']))
+        for po in ordered_sap:
+            ordered_sap[po].sort(key=lambda entry: entry[0])
     result={}; errors=[]; counts=Counter(); seen_candidate=Counter()
     extracted=[]
     for row in ws.iter_rows(min_row=start):
@@ -133,15 +138,37 @@ def import_rec(path, historical_records=None, import_warnings=None):
         if amount is None:continue
         extracted.append((vals,po,amount,row[0].row))
         if missing_item_line:seen_candidate[(po,amount)]+=1
+    rec_by_po={}
+    rec_position={}
+    if missing_item_line:
+        from collections import defaultdict
+        rec_by_po=defaultdict(list)
+        for vals,po,amount,row_num in extracted:
+            rec_position[row_num]=len(rec_by_po[po])
+            rec_by_po[po].append(amount)
     for vals,po,amount,row_num in extracted:
         if missing_item_line:
             options=candidates.get((po,amount),[])
             if not options:
                 counts['unmatched']+=1;continue
-            if len(options)!=1 or seen_candidate[(po,amount)]!=1:
-                counts['ambiguous']+=1;continue
-            line=options[0]
-            counts['recovered']+=1
+            if len(options)==1 and seen_candidate[(po,amount)]==1:
+                line=options[0]
+                counts['recovered']+=1
+            else:
+                # Previous REC has no Item Line: within one PO, the rows are
+                # sorted in the same increasing Item Line order as historical SAP.
+                # Only use row rank when the PO has the same number of rows and
+                # the paired amounts match exactly. Never match by row rank alone.
+                sap_lines=ordered_sap.get(po,[])
+                rec_amounts=rec_by_po[po]
+                index=rec_position[row_num]
+                if len(rec_amounts)!=len(sap_lines) or index>=len(sap_lines):
+                    counts['ambiguous']+=1;continue
+                rank_line,rank_amount=sap_lines[index]
+                if rank_amount!=amount or f'{rank_line:03d}' not in options:
+                    counts['ambiguous']+=1;continue
+                line=f'{rank_line:03d}'
+                counts['ordered']+=1
         else:
             line=re.sub(r'\D','',str(vals['items line'] or '')).zfill(3)[-3:]
             if not line.strip('0'):continue
@@ -152,7 +179,7 @@ def import_rec(path, historical_records=None, import_warnings=None):
     if errors:raise ValueError('; '.join(errors[:5]))
     if not result:raise ValueError('No positions found in previous REC')
     if missing_item_line and import_warnings is not None:
-        import_warnings.append(f'Previous REC has no Items line: recovered {counts["recovered"]} unique PO/amount matches from historical SAP. {counts["ambiguous"]} ambiguous and {counts["unmatched"]} unmatched REC rows were NOT linked; their comments require manual review.')
+        import_warnings.append(f'Previous REC has no Items line: recovered {counts["recovered"]} unique PO/amount matches and {counts["ordered"]} duplicate-amount matches using ascending Item Line order verified against historical SAP. {counts["ambiguous"]} ambiguous and {counts["unmatched"]} unmatched REC rows were NOT linked; their comments require manual review.')
     return result
 
 def reconcile(current,previous):
