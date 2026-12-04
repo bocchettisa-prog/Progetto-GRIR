@@ -41,13 +41,27 @@ def template_bottom(ws):
             return row[0].row
     raise ValueError('Template REC lacks the Total Supporting/Subsidiary Detail footer')
 
+def transfer_style(source_cell, target_cell):
+    """Copy a cell's style safely between different Excel workbooks.
+
+    Raw _style holds font/fill/border numeric IDs scoped to the source workbook.
+    Copying it into another workbook creates missing or mismatched styles (e.g.
+    white text on a blank background). Assigning individual components registers
+    the styles in the destination workbook.
+    """
+    if not source_cell.has_style:
+        return
+    target_cell.font=copy(source_cell.font)
+    target_cell.fill=copy(source_cell.fill)
+    target_cell.border=copy(source_cell.border)
+    target_cell.alignment=copy(source_cell.alignment)
+    target_cell.protection=copy(source_cell.protection)
+    target_cell.number_format=source_cell.number_format
+
 def transfer_row(src,dst,src_num,dst_num,max_col=9,*,values=True):
     for col in range(1,max_col+1):
         a=src.cell(src_num,col);b=dst.cell(dst_num,col)
-        if a.has_style:b._style=copy(a._style)
-        if a.number_format:b.number_format=a.number_format
-        if a.alignment:b.alignment=copy(a.alignment)
-        if a.protection:b.protection=copy(a.protection)
+        transfer_style(a,b)
         if values and a.value is not None:b.value=a.value
         if a.hyperlink:b._hyperlink=copy(a.hyperlink)
     if src_num in src.row_dimensions:
@@ -99,7 +113,7 @@ def export_reconciliation(source_sap,template_path,rec,positions,destination):
     # Add a labelled and styled column I in the NEW output only.
     missing_item_line=not str(src.cell(header,9).value or '').strip()
     if missing_item_line:
-        dst.cell(header,9)._style=copy(src.cell(header,8)._style)
+        transfer_style(src.cell(header,8),dst.cell(header,9))
         dst.cell(header,9).value='Items line'
         dst.column_dimensions['I'].width=14
     for merge in src.merged_cells.ranges:
@@ -114,7 +128,7 @@ def export_reconciliation(source_sap,template_path,rec,positions,destination):
         style_row=min(r,original_last_data)
         transfer_row(src,dst,style_row,r,values=False)
         if missing_item_line:
-            dst.cell(r,9)._style=copy(dst.cell(r,8)._style)
+            transfer_style(dst.cell(r,8),dst.cell(r,9))
         for col,field in [(2,'vendor_text'),(3,'po'),(4,'gl_account'),(5,'account_assignment'),(6,'posting_date'),(8,'comment'),(9,'item_line')]:
             val=p.get(field,'') or None
             if col==6:val=as_excel_date(val)
