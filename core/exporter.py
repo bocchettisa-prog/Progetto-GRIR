@@ -16,12 +16,24 @@ HEADER_ROW=27
 DATA_START=28
 
 def locate_rec(wb):
+    """Locate a supported REC template, with or without a historical Items line column.
+
+    Export uses fixed corporate columns (PO=C, Amount=G, Item Line=I); reject
+    layouts that do not match instead of silently shifting accounting data.
+    """
     for ws in wb:
-        for row in ws.iter_rows(min_row=1,max_row=min(60,ws.max_row),min_col=1,max_col=min(15,ws.max_column)):
+        if ws.title.strip().lower() not in ('rec','reconciliation'):
+            continue
+        for row in ws.iter_rows(min_row=1,max_row=min(80,ws.max_row),min_col=1,max_col=min(15,ws.max_column)):
             labels={str(c.value or '').strip().lower():c.column for c in row}
-            if any('purchase order' in name for name in labels) and any('items line' in name for name in labels):
+            po=next((col for label,col in labels.items() if 'purchase order' in label),None)
+            amount=next((col for label,col in labels.items() if 'amount in local currency' in label),None)
+            line=next((col for label,col in labels.items() if 'items line' in label),None)
+            if po==3 and amount==7 and line in (None,9):
+                if line is None and str(ws.cell(row[0].row,9).value or '').strip():
+                    raise ValueError('Template REC column I must be blank when Items line is missing.')
                 return ws,row[0].row
-    raise ValueError('Template does not contain a recognizable reconciliation table (Purchase order / Items line).')
+    raise ValueError('Template REC must contain Purchase order in column C and Amount in local currency in column G; Items line may be absent or in column I.')
 
 def template_bottom(ws):
     for row in ws.iter_rows(min_row=DATA_START,min_col=4,max_col=4):
@@ -83,6 +95,13 @@ def export_reconciliation(source_sap,template_path,rec,positions,destination):
         target=dst.column_dimensions[letter]
         target.width=dim.width;target.hidden=dim.hidden;target.bestFit=dim.bestFit
     for i in range(1,header+1):transfer_row(src,dst,i,i)
+    # Older entity templates (e.g. NL 2025) have no Items line column.
+    # Add a labelled and styled column I in the NEW output only.
+    missing_item_line=not str(src.cell(header,9).value or '').strip()
+    if missing_item_line:
+        dst.cell(header,9)._style=copy(src.cell(header,8)._style)
+        dst.cell(header,9).value='Items line'
+        dst.column_dimensions['I'].width=14
     for merge in src.merged_cells.ranges:
         if merge.max_row<=header:dst.merge_cells(str(merge))
     rec_positions=[p for p in positions if p['current_minor']!=0 and p.get('match_status')!='Resolved']
@@ -94,6 +113,8 @@ def export_reconciliation(source_sap,template_path,rec,positions,destination):
         r=DATA_START+i
         style_row=min(r,original_last_data)
         transfer_row(src,dst,style_row,r,values=False)
+        if missing_item_line:
+            dst.cell(r,9)._style=copy(dst.cell(r,8)._style)
         for col,field in [(2,'vendor_text'),(3,'po'),(4,'gl_account'),(5,'account_assignment'),(6,'posting_date'),(8,'comment'),(9,'item_line')]:
             val=p.get(field,'') or None
             if col==6:val=as_excel_date(val)
@@ -128,7 +149,7 @@ def export_reconciliation(source_sap,template_path,rec,positions,destination):
     dst.cell(total+10,6).value=f'=SUM(E{recon_items}:E{recon_items+4})'
     dst.cell(total+12,6).value=f'=F{total+2}+F{total+10}-F18+F{total}'
     dst.freeze_panes=src.freeze_panes
-    if src.auto_filter and src.auto_filter.ref:
+    if src.auto_filter and src.auto_filter.ref and not missing_item_line:
         original_filter=src.auto_filter.ref
         left=original_filter.split(':')[0]
         right=''.join(ch for ch in original_filter.split(':')[-1] if ch.isalpha())
