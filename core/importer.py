@@ -97,33 +97,62 @@ def import_sap(path):
        sheet=ws.title,grand_total_minor=grand_total,imported_total_minor=imported_sum,
        validation_difference_minor=difference,grand_total_row=total_row,validated=True)
 
-def import_rec(path):
+def import_rec(path, historical_records=None, import_warnings=None):
+    """Read previous REC. Recover missing item lines only from unique historical SAP matches.
+
+    Never assume worksheet row order, nor assign a comment to an ambiguous PO/amount.
+    """
     wb=load_workbook(path,read_only=False,data_only=True)
     ws=None;headers={}
-    for s in wb:
-        for row in s.iter_rows(min_row=1,max_row=min(80,s.max_row)):
+    for sheet in wb:
+        for row in sheet.iter_rows(min_row=1,max_row=min(80,sheet.max_row)):
             items={str(c.value or '').strip().lower():c.column for c in row}
-            if any('purchase order' in k for k in items) and any('items line' in k for k in items):
-                ws=s;headers=items;start=row[0].row+1;break
+            if any('purchase order' in k for k in items) and any('amount in local currency' in k for k in items):
+                ws=sheet;headers=items;start=row[0].row+1;break
         if ws:break
     if ws is None:raise ValueError('Cannot identify previous REC table')
     get=lambda name:next((v for k,v in headers.items() if name in k),None)
     cols={name:get(name) for name in ('purchase order','items line','amount in local currency','vendor','gl account','account assignment','posting date','comments','status')}
-    if not all(cols[k] for k in ('purchase order','items line','amount in local currency')):raise ValueError('Incomplete REC columns')
-    result={}; errors=[]
+    if not all(cols[k] for k in ('purchase order','amount in local currency')):raise ValueError('Incomplete REC columns')
+    missing_item_line=not cols['items line']
+    if missing_item_line and historical_records is None:
+        raise ValueError('Previous REC has no Items line column; historical SAP records are required for safe matching.')
+    candidates={}
+    if missing_item_line:
+        from collections import defaultdict
+        candidates=defaultdict(list)
+        for item in historical_records:
+            candidates[(item['po'],item['current_minor'])].append(item['item_line'])
+    result={}; errors=[]; counts=Counter(); seen_candidate=Counter()
+    extracted=[]
     for row in ws.iter_rows(min_row=start):
         vals={k:row[col-1].value if col else None for k,col in cols.items()}
         po=re.sub(r'\D','',str(vals['purchase order'] or ''))
         if len(po)!=10 or not po.startswith(('45','47','49')):continue
-        line=re.sub(r'\D','',str(vals['items line'] or '')).zfill(3)[-3:]
-        if not line.strip('0'):continue
+        amount=minor(vals['amount in local currency'])
+        if amount is None:continue
+        extracted.append((vals,po,amount,row[0].row))
+        if missing_item_line:seen_candidate[(po,amount)]+=1
+    for vals,po,amount,row_num in extracted:
+        if missing_item_line:
+            options=candidates.get((po,amount),[])
+            if not options:
+                counts['unmatched']+=1;continue
+            if len(options)!=1 or seen_candidate[(po,amount)]!=1:
+                counts['ambiguous']+=1;continue
+            line=options[0]
+            counts['recovered']+=1
+        else:
+            line=re.sub(r'\D','',str(vals['items line'] or '')).zfill(3)[-3:]
+            if not line.strip('0'):continue
         key=(po,line)
         if key in result:
             errors.append(f'Duplicate previous REC key {po}/{line}');continue
-        value=minor(vals['amount in local currency'])
-        result[key]=dict(po=po,item_line=line,current_minor=value or 0,vendor_text=str(vals['vendor'] or '').strip(),gl_account=str(vals['gl account'] or '').strip(),account_assignment=str(vals['account assignment'] or '').strip(),posting_date=str(vals['posting date'] or '').strip(),comment=str(vals['comments'] or '').strip(),match_status=('Resolved' if (value or 0)==0 else str(vals['status'] or '').strip()))
+        result[key]=dict(po=po,item_line=line,current_minor=amount,vendor_text=str(vals['vendor'] or '').strip(),gl_account=str(vals['gl account'] or '').strip(),account_assignment=str(vals['account assignment'] or '').strip(),posting_date=str(vals['posting date'] or '').strip(),comment=str(vals['comments'] or '').strip(),match_status=('Resolved' if amount==0 else str(vals['status'] or '').strip()))
     if errors:raise ValueError('; '.join(errors[:5]))
     if not result:raise ValueError('No positions found in previous REC')
+    if missing_item_line and import_warnings is not None:
+        import_warnings.append(f'Previous REC has no Items line: recovered {counts["recovered"]} unique PO/amount matches from historical SAP. {counts["ambiguous"]} ambiguous and {counts["unmatched"]} unmatched REC rows were NOT linked; their comments require manual review.')
     return result
 
 def reconcile(current,previous):
@@ -153,8 +182,9 @@ def historical_snapshot_from_excel(path, expected_entity, expected_period, expec
     entity, period=filename_metadata(path)
     if entity!=expected_entity or period>=expected_period:
         raise ValueError(f'Previous Excel must belong to {expected_entity} and precede {expected_period}; found {entity}/{period}.')
-    previous_rec=import_rec(path)
     previous_sap=import_sap(path)
+    rec_warnings=[]
+    previous_rec=import_rec(path, historical_records=previous_sap["records"], import_warnings=rec_warnings)
     if previous_sap['currency']!=expected_currency:
         raise ValueError(f'Previous Excel currency {previous_sap["currency"]} differs from current {expected_currency}.')
     previous_rows=reconcile(previous_sap['records'],{})
@@ -170,5 +200,5 @@ def historical_snapshot_from_excel(path, expected_entity, expected_period, expec
         enriched.append(r)
     return dict(entity=entity,period=period,currency=expected_currency,
                 rows=enriched, rec_count=len(previous_rec),sap_count=len(previous_sap['records']),
-                notes=previous_sap['warnings'], partial=len(previous_rec)<len(enriched),
+                notes=previous_sap['warnings']+rec_warnings, partial=len(previous_rec)<len(enriched),
                 grand_total_minor=previous_sap['grand_total_minor'],imported_total_minor=previous_sap['imported_total_minor'])
